@@ -1,6 +1,10 @@
 package verifystapled
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha3"
+	"encoding/base32"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -88,6 +92,83 @@ func (v *namecoinVerifier) verifyMessage(message, sig string) bool {
 	}
 	if !verifyResult {
 		log.Debugf("blockchain message signature verification returned false: %s", v.address())
+		return false
+	}
+
+	return true
+}
+
+// onionVerifier uses Ed25519ctx. Nick Mathewson told me on IRC that this was
+// likely to get standardized by Tor Project, but it isn't yet. Don't use this
+// in production unless you're okay with a format rug pull.
+type onionVerifier struct {
+	contextHeader   string
+	onionLabel      string
+	onionPublicKey  ed25519.PublicKey
+}
+
+func getPublicKeyFromOnionLabel(onion2LDLabel string) (ed25519.PublicKey, error) {
+	labelUpper := strings.ToUpper(onion2LDLabel)
+
+	labelBytes, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(labelUpper)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(labelBytes) != 32 + 2 + 1 {
+		return nil, fmt.Errorf("Wrong label length")
+	}
+
+	version := labelBytes[32+2]
+	if version != 3 {
+		return nil, fmt.Errorf("Wrong version")
+	}
+
+	publicKeyBytes := labelBytes[:32]
+
+	checksumPreimage := []byte(".onion checksum")
+	checksumPreimage = append(checksumPreimage, publicKeyBytes...)
+	checksumPreimage = append(checksumPreimage, version)
+
+	checksum := sha3.Sum256(checksumPreimage)
+	if !bytes.Equal(labelBytes[32:32+2], checksum[:2]) {
+		return nil, fmt.Errorf("Wrong checksum")
+	}
+
+	return publicKeyBytes, nil
+}
+
+func newOnionVerifier(label, contextHeader string) (*onionVerifier, error) {
+	publicKey, err := getPublicKeyFromOnionLabel(label)
+	if err != nil {
+		return nil, err
+	}
+
+	if !strings.HasSuffix(contextHeader, ": ") {
+		return nil, fmt.Errorf("Invalid context header")
+	}
+
+	contextHeader = strings.TrimSuffix(contextHeader, ": ")
+
+	return &onionVerifier{
+		contextHeader: contextHeader,
+		onionLabel: label,
+		onionPublicKey: publicKey,
+	}, nil
+}
+
+func (v *onionVerifier) address() string {
+	return v.onionLabel
+}
+
+func (v *onionVerifier) verifyMessage(message, sig string) bool {
+	opts := &ed25519.Options{
+		Context: v.contextHeader,
+	}
+
+	err := ed25519.VerifyWithOptions(v.onionPublicKey, []byte(message), []byte(sig), opts)
+	if err != nil {
+		log.Debugf("onion message signature verification failed for %s: %s", v.address(), err)
 		return false
 	}
 
@@ -226,6 +307,22 @@ func (sd *StapledData) Verify(namecoin *ncrpcclient.Client) (ok bool, err error)
 		return sd.verifyAny(verifier)
 	}
 
-	log.Debugf("eTLD doesn't support blockchain messages: %s", sd.Domain)
+	if strings.HasSuffix(sd.Domain, ".onion") {
+		domainWithoutETLD = strings.TrimSuffix(sd.Domain, ".onion")
+
+		// Remove subdomain labels
+		labels := strings.Split(domainWithoutETLD, ".")
+		label := labels[len(labels)-1]
+
+		verifier, err := newOnionVerifier(label, sd.MessageHeader)
+		if err != nil {
+			log.Debugf("failed to create Onion verifier for %s: %s", sd.Domain, err)
+			return false, nil
+		}
+
+		return sd.verifyAny(verifier)
+	}
+
+	log.Debugf("eTLD doesn't support certification messages: %s", sd.Domain)
 	return false, nil
 }
