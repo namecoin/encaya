@@ -32,6 +32,128 @@ type StapledData struct {
 	NotAfter string
 }
 
+type messageVerifier interface {
+	address() string
+	verifyMessage(message, sig string) bool
+}
+
+type namecoinVerifier struct {
+	contextHeader   string
+	namecoinAddress string
+	namecoin        *ncrpcclient.Client
+}
+
+func newNamecoinVerifier(label, contextHeader string, namecoin *ncrpcclient.Client) (*namecoinVerifier, error) {
+	// Prepend blockchain namespace
+	blockchainName := "d/" + label
+
+	// TODO: stream isolation
+	nameData, err := namecoin.NameShow(blockchainName, &ncbtcjson.NameShowOptions{StreamID: ""})
+	if err != nil {
+		if jerr, ok := err.(*btcjson.RPCError); ok {
+			if jerr.Code == btcjson.ErrRPCWallet {
+				// ErrRPCWallet from name_show indicates that
+				// the name does not exist.
+				return nil, fmt.Errorf("name does not exist on blockchain: %s", blockchainName)
+			}
+		}
+
+		// Some error besides NXDOMAIN happened; pass that error
+		// through unaltered.
+		return nil, err
+	}
+
+	nameAddress := nameData.Address
+
+	return &namecoinVerifier{
+		contextHeader: contextHeader,
+		namecoinAddress: nameAddress,
+		namecoin: namecoin,
+	}, nil
+}
+
+func (v *namecoinVerifier) address() string {
+	return v.namecoinAddress
+}
+
+func (v *namecoinVerifier) verifyMessage(message, sig string) bool {
+	addressDecoded := AddressPassThrough(v.address())
+
+	messageWithHeader := v.contextHeader + message
+
+	verifyResult, err := v.namecoin.VerifyMessage(addressDecoded, sig, messageWithHeader)
+	if err != nil {
+		log.Debugf("blockchain message signature verification failed for %s: %s", v.address(), err)
+		return false
+	}
+	if !verifyResult {
+		log.Debugf("blockchain message signature verification returned false: %s", v.address())
+		return false
+	}
+
+	return true
+}
+
+func (sd *StapledData) verifyAny(verifier messageVerifier) (ok bool, err error) {
+	sigs := []map[string]string{}
+
+	err = json.Unmarshal([]byte(sd.SigsJSON), &sigs)
+	if err != nil {
+		log.Debugf("failed to Unmarshal blockchain message sigs for %s: %s", sd.Domain, err)
+		return false, nil
+	}
+
+	for _, sig := range sigs {
+		sigAddress, ok := sig["blockchainaddress"]
+		if !ok {
+			log.Debugf("stapled signature does not contain address: %s", sd.Domain)
+			continue
+		}
+
+		if sigAddress != verifier.address() {
+			log.Debugf("stapled signature's address %s is not the current name owner %s: %s", sigAddress, verifier.address(), sd.Domain)
+			continue
+		}
+
+		messageData := map[string]string{
+			sd.PubType: sd.PubBase64,
+			"domain": sd.Domain,
+			"address": sigAddress,
+		}
+
+		if sd.NotAfter != "" {
+			messageData["notafter"] = sd.NotAfter
+		} else {
+			log.Debugf("stapled notafter field missing: %s", sd.Domain)
+		}
+
+		messageDataBytes, err := json.Marshal(messageData)
+		if err != nil {
+			return false, fmt.Errorf("failed to Marshal blockchain message data: %w", err)
+		}
+
+		sigSig, ok := sig["blockchainsig"]
+		if !ok {
+			log.Debugf("stapled signature does not contain signature: %s", sd.Domain)
+			continue
+		}
+
+		verifyResult := verifier.verifyMessage(string(messageDataBytes), sigSig)
+
+		if !verifyResult {
+			log.Debugf("blockchain message signature verification returned false: %s", sd.Domain)
+			continue
+		}
+
+		// Signature check passed.
+		return true, nil
+	}
+
+	// No sigs matched. Return no cert.
+	log.Debugf("off-chain message list exhausted: %s", sd.Domain)
+	return false, nil
+}
+
 func (sd *StapledData) Verify(namecoin *ncrpcclient.Client) (ok bool, err error) {
 	if sd.MessageHeader == "" {
 		// This is a software bug.
@@ -53,107 +175,57 @@ func (sd *StapledData) Verify(namecoin *ncrpcclient.Client) (ok bool, err error)
 		return false, nil
 	}
 
-	var blockchainName string
+	var domainWithoutETLD string
 
 	// Remove eTLD suffix
 	if strings.HasSuffix(sd.Domain, ".bit") {
-		blockchainName = strings.TrimSuffix(sd.Domain, ".bit")
-	} else if strings.HasSuffix(sd.Domain, ".bit.onion") {
-		blockchainName = strings.TrimSuffix(sd.Domain, ".bit.onion")
-	} else {
-		log.Debugf("eTLD doesn't support blockchain messages: %s", sd.Domain)
-		return false, nil
-	}
+		domainWithoutETLD = strings.TrimSuffix(sd.Domain, ".bit")
 
-	// Remove subdomain labels
-	labels := strings.Split(blockchainName, ".")
-	blockchainName = labels[len(labels)-1]
+		// Remove subdomain labels
+		labels := strings.Split(domainWithoutETLD, ".")
+		label := labels[len(labels)-1]
 
-	// Prepend blockchain namespace
-	blockchainName = "d/" + blockchainName
-
-	sigs := []map[string]string{}
-
-	err = json.Unmarshal([]byte(sd.SigsJSON), &sigs)
-	if err != nil {
-		log.Debugf("failed to Unmarshal blockchain message sigs for %s: %s", sd.Domain, err)
-		return false, nil
-	}
-
-	// TODO: stream isolation
-	nameData, err := namecoin.NameShow(blockchainName, &ncbtcjson.NameShowOptions{StreamID: ""})
-	if err != nil {
-		if jerr, ok := err.(*btcjson.RPCError); ok {
-			if jerr.Code == btcjson.ErrRPCWallet {
-				// ErrRPCWallet from name_show indicates that
-				// the name does not exist.
-				log.Debugf("name does not exist on blockchain: %s", sd.Domain)
-				return false, nil
-			}
-		}
-
-		// Some error besides NXDOMAIN happened; pass that error
-		// through unaltered.
-		log.Debugf("blockchain query failed for %s: %s", sd.Domain, err)
-		return false, err
-	}
-
-	nameAddress := nameData.Address
-
-	for _, sig := range sigs {
-		sigAddress, ok := sig["blockchainaddress"]
-		if !ok {
-			log.Debugf("stapled signature does not contain address: %s", sd.Domain)
-			continue
-		}
-
-		if sigAddress != nameAddress {
-			log.Debugf("stapled signature's address %s is not the current name owner %s: %s", sigAddress, nameAddress, sd.Domain)
-			continue
-		}
-
-		addressDecoded := AddressPassThrough(nameAddress)
-
-		messageData := map[string]string{
-			sd.PubType: sd.PubBase64,
-			"domain": sd.Domain,
-			"address": sigAddress,
-		}
-
-		if sd.NotAfter != "" {
-			messageData["notafter"] = sd.NotAfter
-		} else {
-			log.Debugf("stapled notafter field missing: %s", sd.Domain)
-		}
-
-		messageDataBytes, err := json.Marshal(messageData)
+		verifier, err := newNamecoinVerifier(label, sd.MessageHeader, namecoin)
 		if err != nil {
-			return false, fmt.Errorf("failed to Marshal blockchain message data: %w", err)
+			log.Debugf("failed to create Namecoin verifier for %s: %s", sd.Domain, err)
+			return false, nil
 		}
 
-		messageStr := sd.MessageHeader + string(messageDataBytes)
-
-		sigSig, ok := sig["blockchainsig"]
-		if !ok {
-			log.Debugf("stapled signature does not contain signature: %s", sd.Domain)
-			continue
-		}
-
-		verifyResult, err := namecoin.VerifyMessage(addressDecoded, sigSig, messageStr)
-		if err != nil {
-			log.Debugf("blockchain message signature verification failed for %s: %s", sd.Domain, err)
-			continue
-		}
-		if !verifyResult {
-			log.Debugf("blockchain message signature verification returned false: %s", sd.Domain)
-			continue
-		}
-
-		// Signature check passed.
-		return true, nil
+		return sd.verifyAny(verifier)
 	}
 
-	// No sigs matched. Return no cert.
-	log.Debugf("off-chain message list exhausted: %s", sd.Domain)
+	if strings.HasSuffix(sd.Domain, ".bit.onion") {
+		domainWithoutETLD = strings.TrimSuffix(sd.Domain, ".bit.onion")
+
+		// Remove subdomain labels
+		labels := strings.Split(domainWithoutETLD, ".")
+		label := labels[len(labels)-1]
+
+		verifier, err := newNamecoinVerifier(label, sd.MessageHeader, namecoin)
+		if err != nil {
+			log.Debugf("failed to create Namecoin verifier for %s: %s", sd.Domain, err)
+			return false, nil
+		}
+
+		return sd.verifyAny(verifier)
+	}
+
+	if strings.HasSuffix(sd.Domain, ".bit.i2p") {
+		domainWithoutETLD = strings.TrimSuffix(sd.Domain, ".bit.i2p")
+
+		// Remove subdomain labels
+		labels := strings.Split(domainWithoutETLD, ".")
+		label := labels[len(labels)-1]
+
+		verifier, err := newNamecoinVerifier(label, sd.MessageHeader, namecoin)
+		if err != nil {
+			log.Debugf("failed to create Namecoin verifier for %s: %s", sd.Domain, err)
+			return false, nil
+		}
+
+		return sd.verifyAny(verifier)
+	}
+
+	log.Debugf("eTLD doesn't support blockchain messages: %s", sd.Domain)
 	return false, nil
 }
