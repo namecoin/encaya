@@ -279,7 +279,7 @@ func GenerateCerts(cfg *Config) {
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			CommonName:   "aia.x--nmc.bit",
-			SerialNumber: "Namecoin TLS Certificate",
+			SerialNumber: "Namecoin X.509 Certificate",
 		},
 		NotBefore: time.Now().Add(-1 * time.Hour),
 		NotAfter:  time.Now().Add(43800 * time.Hour),
